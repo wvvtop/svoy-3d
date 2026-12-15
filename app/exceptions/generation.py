@@ -41,3 +41,52 @@ class UnsupportedGenerationModeError(GenerationError):
     status_code = status.HTTP_400_BAD_REQUEST
     code = "unsupported_generation_mode"
     message = "Unsupported generation mode"
+
+
+class GenerationRetryNotAllowedError(GenerationError):
+    """Повторный запуск задачи генерации недоступен.
+
+    Используется, когда администратор запрашивает повтор задачи,
+    которая ещё выполняется, уже успешно завершена или завершилась
+    ошибкой, для которой повтор запрещён.
+
+    Attributes:
+        status_code: HTTP-код конфликта с текущим состоянием задачи.
+        code: Машиночитаемый код ошибки для клиента API.
+        message: Сообщение для администратора.
+    """
+
+    status_code = 409
+    code = "generation_retry_not_allowed"
+    message = "Эту задачу генерации нельзя запустить повторно."
+
+
+class GenerationSelectionError(GenerationError):
+    """Выбранное сочетание провайдера, модели и режима недоступно.
+
+    Attributes:
+        status_code: HTTP-статус ошибки проверки параметров.
+        code: Постоянный код ошибки для клиента API.
+        message: Общее описание ошибки. Конкретная причина и выбранные
+            параметры передаются сервисом в details.
+    """
+
+    status_code = 422
+    code = "generation_selection_error"
+    message = "Не удалось выбрать параметры генерации."
+
+
+class GenerationProviderNotFoundError(GenerationError):
+    """Запрошенный провайдер отсутствует в каталоге Admin API."""
+
+    status_code = 404
+    code = "generation_provider_not_found"
+    message = "Провайдер генерации не найден."
+
+
+class GenerationCatalogModelNotFoundError(GenerationError):
+    """У выбранного провайдера отсутствует запрошенная модель."""
+
+    status_code = 404
+    code = "generation_model_not_found"
+    message = "Модель у выбранного провайдера не найдена."
