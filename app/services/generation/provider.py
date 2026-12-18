@@ -1,56 +1,25 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any
 
-from app.schemas.enums.order import PhotoPosition
-
-
-class ProviderStatus(str, Enum):
-    """Доменные статусы генерации (общие для всех провайдеров)."""
-
-    QUEUED = "QUEUED"
-    PROCESSING = "PROCESSING"
-    SUCCEEDED = "SUCCEEDED"
-    FAILED = "FAILED"
-
-
-@dataclass
-class GenerationHandle:
-    """
-    Идентификатор задачи во внешнем сервисе.
-
-    Attributes:
-        provider_name: Имя провайдера (например, "genapi").
-        external_id: ID задачи у провайдера.
-    """
-
-    provider_name: str
-    external_id: str
-
-
-@dataclass
-class GenerationStatusResult:
-    """
-    Результат опроса статуса генерации.
-
-    Attributes:
-        status: Доменный статус (ProviderStatus).
-        progress: Прогресс в процентах (0–100) или None.
-        error: Текст ошибки, если генерация провалилась.
-        raw: Сырой ответ провайдера для отладки.
-    """
-    status: ProviderStatus
-    progress: int | None = None
-    error: str | None = None
-    raw: dict[str, Any] | None = None
+from app.services.generation.schemas import (
+    GenerationRequest,
+    GenerationHandle,
+    GenerationStatusResult,
+    GenerationResult,
+    ProviderStatus,
+)
 
 
 class GenerationProvider(ABC):
     """
-    Интерфейс провайдера генерации 3D-моделей.
+    Абстрактный провайдер генерации 3D-моделей.
 
-    Реализации: GenAPIProvider, ReplicateProvider, MeshyProvider, SelfHostedProvider…
+    Определяет общий интерфейс взаимодействия
+    с внешними и локальными сервисами генерации.
+
+    Attributes:
+        name: Уникальное имя провайдера.
+        supports_presigned_urls: Поддерживает ли провайдер
+            получение фотографий по временным ссылкам.
     """
 
     name: str
@@ -59,24 +28,29 @@ class GenerationProvider(ABC):
     @abstractmethod
     async def start_generation(
         self,
-        images: dict[PhotoPosition, "ImagePayload"],
-        *,
-        mode: str = "multi_view",
+        request: GenerationRequest,
     ) -> GenerationHandle:
         """
-        Запускает генерацию у провайдера.
+        Запускает генерацию 3D-модели у провайдера.
 
         Args:
-            images: Словарь {PhotoPosition: ImagePayload}.
-            mode: Режим генерации ("multi_view" | "single_view").
+            request: Данные генерации, включая выбранную
+                модель, режим и фотографии.
 
         Returns:
-            GenerationHandle: Идентификатор запущенной задачи.
+            GenerationHandle: Идентификатор запущенной
+                генерации во внешнем сервисе.
 
         Raises:
-            GenerationTemporaryError: При временной ошибке (можно повторить).
-            GenerationPermanentError: При постоянной ошибке.
+            GenerationTemporaryError: Временная ошибка,
+                при которой безопасен повтор запроса.
+            GenerationPermanentError: Ошибка входных данных
+                или конфигурации провайдера.
+            GenerationSubmissionUnknownError: Результат
+                отправки запроса неизвестен.
         """
+
+        ...
 
     @abstractmethod
     async def get_status(
@@ -84,34 +58,56 @@ class GenerationProvider(ABC):
         handle: GenerationHandle,
     ) -> GenerationStatusResult:
         """
-        Возвращает доменный статус задачи.
+        Получает текущее состояние генерации.
 
         Args:
-            handle: Идентификатор задачи.
+            handle: Идентификатор задачи у провайдера.
 
         Returns:
-            GenerationStatusResult: Текущий статус и метаданные.
+            GenerationStatusResult: Статус генерации,
+                прогресс выполнения и информация об ошибке.
+
+        Raises:
+            GenerationTemporaryError: Временная ошибка
+                получения статуса.
+            GenerationPermanentError: Невозможно получить
+                статус указанной генерации.
         """
+
+        ...
 
     @abstractmethod
     async def download_result(
         self,
         handle: GenerationHandle,
-    ) -> bytes:
+    ) -> GenerationResult:
         """
-        Скачивает готовый .glb-файл.
+        Получает файлы завершённой генерации.
 
         Args:
-            handle: Идентификатор задачи.
+            handle: Идентификатор задачи у провайдера.
 
         Returns:
-            bytes: Содержимое .glb.
+            GenerationResult: Список полученных файлов.
 
         Raises:
-            GenerationTemporaryError: Временная ошибка скачивания.
-            GenerationProviderFailedError: Провайдер сообщил о провале.
+            GenerationTemporaryError: Результат ещё не готов
+                или произошла временная ошибка скачивания.
+            GenerationPermanentError: Получен некорректный
+                результат или отсутствуют файлы.
+            GenerationProviderFailedError: Генерация
+                завершилась ошибкой на стороне провайдера.
         """
 
+        ...
 
-# Отложенный импорт для избежания цикла
-from app.services.generation.schemas import ImagePayload  # noqa: E402
+    async def close(self) -> None:
+        """
+        Освобождает ресурсы, используемые провайдером.
+
+        Может переопределяться для закрытия HTTP-клиентов
+        и других открытых соединений.
+
+        Returns:
+            None.
+        """

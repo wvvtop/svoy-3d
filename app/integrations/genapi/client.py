@@ -4,6 +4,7 @@ import httpx
 
 from app.integrations.genapi.exceptions import (
     GenAPIPermanentError,
+    GenAPISubmissionUnknownError,
     GenAPITemporaryError,
 )
 from app.integrations.genapi.schemas import (
@@ -14,43 +15,38 @@ from app.integrations.genapi.schemas import (
 
 class GenAPIClient:
     """
-    HTTP-клиент GenAPI на httpx.
+    Асинхронный HTTP-клиент сервиса GenAPI.
 
-    Держит два клиента:
-    - api_client — для запросов к GenAPI;
-    - download_client — для скачивания тяжёлых файлов.
+    Обеспечивает создание генераций, получение статусов
+    и скачивание файлов результатов.
 
-    Жизненный цикл: создаётся один раз в Worker-е,
-    закрывается при остановке.
+    Attributes:
+        _api_client: HTTP-клиент для запросов к GenAPI.
+        _download_client: HTTP-клиент для скачивания файлов.
     """
 
     def __init__(
         self,
         api_key: str,
         base_url: str,
-        network: str,
-        model: str,
         request_timeout: int = 60,
         download_timeout: int = 300,
     ) -> None:
         """
-        Создаёт клиент и оба httpx.AsyncClient.
+        Инициализирует HTTP-клиенты GenAPI.
 
         Args:
-            api_key: Bearer-токен GenAPI.
-            base_url: Базовый URL (например, https://api.gen-api.ru).
-            network: Имя сети GenAPI.
-            model: Имя модели.
-            request_timeout: Таймаут API-запросов (сек).
-            download_timeout: Таймаут скачивания файлов (сек).
+            api_key: Ключ авторизации GenAPI.
+            base_url: Базовый адрес API.
+            request_timeout: Таймаут запросов к API в секундах.
+            download_timeout: Таймаут скачивания в секундах.
+
+        Returns:
+            None.
         """
-        
-        self._base_url = base_url.rstrip("/")
-        self._network = network
-        self._model = model
 
         self._api_client = httpx.AsyncClient(
-            base_url=self._base_url,
+            base_url=base_url.rstrip("/"),
             headers={
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
@@ -65,167 +61,252 @@ class GenAPIClient:
             timeout=httpx.Timeout(
                 download_timeout,
                 connect=10.0,
-                read=download_timeout,
             ),
         )
 
     async def close(self) -> None:
-        """Закрывает оба HTTP-клиента."""
-
-        await self._api_client.aclose()
-        await self._download_client.aclose()
-
-    # ── helpers ──────────────────────────────────────────
-
-    def _create_url(self) -> str:
         """
-        Возвращает URL эндпоинта создания генерации.
+        Закрывает HTTP-клиенты и освобождает соединения.
 
         Returns:
-            str: Полный URL.
-        """
-        
-        return f"/api/v1/networks/{self._network}"
-
-    def _status_url(self, request_id: str) -> str:
-        """
-        Возвращает URL эндпоинта статуса.
-
-        Args:
-            request_id: ID задачи GenAPI.
-
-        Returns:
-            str: Полный URL.
+            None.
         """
 
-        return f"/api/v1/request/get/{request_id}"
+        try:
+            await self._api_client.aclose()
+        finally:
+            await self._download_client.aclose()
 
     @staticmethod
-    def _raise_for_status(status_code: int, body: str) -> None:
+    def _raise_for_status(
+        response: httpx.Response,
+    ) -> None:
         """
-        Проверяет HTTP-статус и кидает соответствующее исключение.
+        Проверяет HTTP-статус ответа.
 
         Args:
-            status_code: HTTP-код ответа.
-            body: Тело ответа (для сообщения).
+            response: Полученный HTTP-ответ.
+
+        Returns:
+            None.
 
         Raises:
-            GenAPITemporaryError: При 5xx.
-            GenAPIPermanentError: При 4xx.
+            GenAPITemporaryError: Временная ошибка сервера
+                или превышение лимита запросов.
+            GenAPIPermanentError: Некорректный запрос
+                или другой неожиданный HTTP-статус.
         """
 
-        if status_code >= 500:
+        status_code = response.status_code
+
+        if status_code in (408, 429) or status_code >= 500:
             raise GenAPITemporaryError(
-                f"GenAPI server error {status_code}: {body[:500]}"
-            )
-        if status_code >= 400:
-            raise GenAPIPermanentError(
-                f"GenAPI client error {status_code}: {body[:500]}"
+                f"Временная ошибка GenAPI: HTTP {status_code}"
             )
 
-    # ── публичные методы ─────────────────────────────────
+        if not 200 <= status_code < 300:
+            raise GenAPIPermanentError(
+                f"Ошибка GenAPI: HTTP {status_code}"
+            )
+
+    @staticmethod
+    def _parse_json(
+        response: httpx.Response,
+    ) -> dict[str, Any]:
+        """
+        Преобразует HTTP-ответ в словарь.
+
+        Args:
+            response: HTTP-ответ сервиса.
+
+        Returns:
+            dict[str, Any]: Данные JSON-ответа.
+
+        Raises:
+            GenAPIPermanentError: Ответ не является
+                корректным JSON-объектом.
+        """
+
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GenAPIPermanentError(
+                "GenAPI вернул некорректный JSON"
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise GenAPIPermanentError(
+                "Ожидался JSON-объект"
+            )
+
+        return data
 
     async def create_generation(
         self,
+        network: str,
+        model: str,
         image_params: dict[str, Any],
         *,
         mode: str = "multi_view",
+        textured_mesh: bool | None = None,
     ) -> GenAPICreateResponse:
         """
-        Запускает генерацию у GenAPI (JSON или multipart).
+        Создаёт задачу генерации в GenAPI.
+
+        Поддерживает передачу фотографий в виде ссылок
+        через JSON или файлов через multipart/form-data.
 
         Args:
-            image_params: Параметры изображений от адаптера.
+            network: Идентификатор сети GenAPI.
+            model: Идентификатор модели GenAPI.
+            image_params: Параметры фотографий,
+                подготовленные адаптером провайдера.
             mode: Режим генерации.
+            textured_mesh: Необходимость текстурирования модели.
+                Если None, параметр не передаётся в GenAPI.
 
         Returns:
-            GenAPICreateResponse: Ответ с request_id.
+            GenAPICreateResponse: Идентификатор созданной
+                задачи и информация о её состоянии.
 
         Raises:
-            GenAPITemporaryError: Временная ошибка сети.
-            GenAPIPermanentError: Постоянная ошибка (4xx).
+            GenAPITemporaryError: Не удалось установить
+                соединение с GenAPI.
+            GenAPIPermanentError: Запрос отклонён.
+            GenAPISubmissionUnknownError: Неизвестно,
+                была ли создана задача генерации.
         """
 
+        url = f"/api/v1/networks/{network}"
+
         uses_files = any(
-            isinstance(v, tuple) for v in image_params.values()
+            isinstance(value, tuple)
+            for value in image_params.values()
         )
 
         try:
             if uses_files:
-                data: dict[str, Any] = {
-                    "model": self._model,
+                data = {
+                    "model": model,
                     "mode": mode,
                 }
-                files: dict[str, tuple] = {}
+
+                files = {}
+
+                if textured_mesh is not None:
+                    data["textured_mesh"] = "true" if textured_mesh else "false"
 
                 for key, value in image_params.items():
                     if isinstance(value, tuple):
-                        filename, content, ctype = value
-                        files[key] = (filename, content, ctype)
+                        files[key] = value
                     else:
                         data[key] = value
 
-                resp = await self._api_client.post(
-                    self._create_url(),
+                response = await self._api_client.post(
+                    url,
                     data=data,
-                    files=files or None,
+                    files=files,
                 )
+
             else:
                 payload = {
-                    "model": self._model,
+                    "model": model,
                     "mode": mode,
                     **image_params,
                 }
-                resp = await self._api_client.post(
-                    self._create_url(),
+
+                if textured_mesh is not None:
+                    payload["textured_mesh"] = textured_mesh
+
+                response = await self._api_client.post(
+                    url,
                     json=payload,
                 )
 
-            self._raise_for_status(resp.status_code, resp.text)
-            data = resp.json()
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+        ) as exc:
+            raise GenAPITemporaryError(
+                "Не удалось установить соединение с GenAPI"
+            ) from exc
 
-        except httpx.TimeoutException as exc:
-            raise GenAPITemporaryError(
-                f"GenAPI timeout: {exc}"
-            ) from exc
         except httpx.TransportError as exc:
-            raise GenAPITemporaryError(
-                f"GenAPI transport error: {exc}"
+            raise GenAPISubmissionUnknownError(
+                "Не получено подтверждение создания генерации"
             ) from exc
+
+        # Неопределённый результат отправки
+        if (
+            response.status_code == 408
+            or response.status_code >= 500
+        ):
+            raise GenAPISubmissionUnknownError(
+                f"Результат создания генерации неизвестен: "
+                f"HTTP {response.status_code}"
+            )
+
+        self._raise_for_status(response)
+
+        try:
+            data = self._parse_json(response)
+        except GenAPIPermanentError as exc:
+            raise GenAPISubmissionUnknownError(
+                "Получен некорректный ответ на создание генерации"
+            ) from exc
+
+        request_id = data.get("request_id")
+
+        if (
+            not isinstance(request_id, (str, int))
+            or isinstance(request_id, bool)
+            or not str(request_id).strip()
+        ):
+            raise GenAPISubmissionUnknownError(
+                "GenAPI не вернул корректный request_id"
+            )
 
         return GenAPICreateResponse(
-            request_id=str(data["request_id"]),
+            request_id=str(request_id),
             status=str(data.get("status", "starting")),
             raw=data,
         )
 
-    async def get_status(self, request_id: str) -> GenAPIStatusResponse:
+    async def get_status(
+        self,
+        request_id: str,
+    ) -> GenAPIStatusResponse:
         """
-        Возвращает статус задачи GenAPI.
+        Получает текущий статус задачи генерации.
 
         Args:
-            request_id: ID задачи.
+            request_id: Идентификатор задачи в GenAPI.
 
         Returns:
-            GenAPIStatusResponse: Статус, result, full_response.
+            GenAPIStatusResponse: Статус и информация
+                о результатах генерации.
+
+        Raises:
+            GenAPITemporaryError: Временная ошибка
+                получения статуса.
+            GenAPIPermanentError: Некорректный запрос
+                или ответ сервиса.
         """
 
+        url = f"/api/v1/request/get/{request_id}"
+
         try:
-            resp = await self._api_client.get(
-                self._status_url(request_id),
-            )
-            self._raise_for_status(resp.status_code, resp.text)
-            data = resp.json()
-    
-        except httpx.TimeoutException as exc:
-            raise GenAPITemporaryError(
-                f"GenAPI status timeout: {exc}"
-            ) from exc
+            response = await self._api_client.get(url)
+
         except httpx.TransportError as exc:
             raise GenAPITemporaryError(
-                f"GenAPI status transport error: {exc}"
+                "Не удалось получить статус генерации"
             ) from exc
-    
+
+        self._raise_for_status(response)
+        data = self._parse_json(response)
+
         return GenAPIStatusResponse(
             request_id=request_id,
             status=str(data.get("status", "unknown")),
@@ -235,27 +316,37 @@ class GenAPIClient:
             raw=data,
         )
 
-    async def download_model(self, url: str) -> bytes:
+    async def download_model(
+        self,
+        url: str,
+    ) -> bytes:
         """
-        Скачивает .glb по прямой ссылке.
+        Скачивает файл результата генерации.
 
         Args:
-            url: URL модели.
+            url: Адрес файла результата.
 
         Returns:
-            bytes: Содержимое файла.
+            bytes: Бинарное содержимое файла.
+
+        Raises:
+            GenAPITemporaryError: Временная ошибка скачивания.
+            GenAPIPermanentError: Ошибка HTTP или пустой файл.
         """
 
         try:
-            resp = await self._download_client.get(url)
-            self._raise_for_status(resp.status_code, "")
-            return resp.content
+            response = await self._download_client.get(url)
 
-        except httpx.TimeoutException as exc:
-            raise GenAPITemporaryError(
-                f"GenAPI download timeout: {exc}"
-            ) from exc
         except httpx.TransportError as exc:
             raise GenAPITemporaryError(
-                f"GenAPI download transport error: {exc}"
+                "Не удалось скачать результат генерации"
             ) from exc
+
+        self._raise_for_status(response)
+
+        if not response.content:
+            raise GenAPIPermanentError(
+                "Получен пустой файл генерации"
+            )
+
+        return response.content
